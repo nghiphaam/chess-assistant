@@ -13,8 +13,13 @@ SF_OBJS := $(patsubst $(SF)/%.cpp,$(OBJ)/sf/%.o,$(SF_SRCS))
 
 CXXFLAGS ?= -std=c++17 -O1 -pthread -w -DNDEBUG -DIS_64BIT -DUSE_POPCNT -DNNUE_EMBEDDING_OFF -I$(SF) -I..
 
-run: test_core
+run: test_bm test_core
+	./test_bm
 	./test_core
+
+# board_model has no Stockfish dependency
+test_bm: ../board_model.cpp test_board_model.cpp ../board_model.h
+	$(CXX) -std=c++17 -O1 -Wall -I.. ../board_model.cpp test_board_model.cpp -o $@
 
 test_core: $(SF_OBJS) $(OBJ)/engine_core.o $(OBJ)/test_core.o
 	$(CXX) -pthread $^ -o $@
@@ -32,6 +37,6 @@ $(OBJ)/test_core.o: test_core.cpp ../engine_core.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
-	rm -rf $(OBJ) test_core
+	rm -rf $(OBJ) test_core test_bm
 
 .PHONY: run clean

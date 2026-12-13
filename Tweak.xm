@@ -6,6 +6,7 @@
 #import <dlfcn.h>
 #import <malloc/malloc.h>
 #import "engine.h"
+#include "board_model.h"
 #import "maia.h"
 
 #define CH_ACCENT [UIColor colorWithRed:0.49 green:0.66 blue:0.32 alpha:1.0]
@@ -2976,6 +2977,67 @@ static int       gBotSide = 0;
 static char      gPrevBotBoard[8][8];
 static BOOL      gHavePrevBoard = NO;
 
+// ---- Position straight from the Swift board's model -------------------------------------------
+// SwiftChessBoard.ChessBoard keeps its position in currentGameState.position (pieces, active
+// colour, castling rights), see board_model.h. This needs no piece views, so it also works while
+// pieces animate, and it knows whose turn it is instead of guessing it from board diffs.
+static size_t chHeapSize(const void *p) { return malloc_size(p); }
+
+static void chLogModelStatusOnce(const char *what, const uint8_t *state, size_t avail) {
+    static NSString *sLast = nil;
+    NSString *msg = [NSString stringWithUTF8String:what];
+    if ([msg isEqualToString:sLast]) return;
+    sLast = msg;
+    NSMutableString *hex = [NSMutableString string];
+    for (size_t i = 0; state && i + 8 <= avail && i < 96; i += 8) {
+        uint64_t w; memcpy(&w, state + i, 8);
+        [hex appendFormat:@" %llx", (unsigned long long)w];
+    }
+    dbg([NSString stringWithFormat:@"board model: %@ | state words:%@", msg, hex]);
+}
+
+static NSString *buildModelFEN(UIView *board, int *outUserColor, int *outStm) {
+    Class cls = [board class];
+    Ivar iv = class_getInstanceVariable(cls, "currentGameState");
+    if (!iv) { chLogModelStatusOnce("no currentGameState ivar", NULL, 0); return nil; }
+    ptrdiff_t off = ivar_getOffset(iv);
+    size_t inst = class_getInstanceSize(cls);
+    if (off <= 0 || (size_t)off + 40 > inst) { chLogModelStatusOnce("currentGameState offset outside object", NULL, 0); return nil; }
+
+    const uint8_t *state = (const uint8_t *)(__bridge const void *)board + off;
+    size_t avail = MIN(inst - (size_t)off, (size_t)160);
+
+    BoardModel::Position pos;
+    BoardModel::Status st = BoardModel::readBoardModel(state, avail, chHeapSize, pos);
+    if (st != BoardModel::Status::Ok) {
+        chLogModelStatusOnce(BoardModel::statusName(st), state, avail);
+        return nil;
+    }
+
+    NSString *fen = [NSString stringWithFormat:@"%s %c %s %s %d %d", pos.placement,
+                     pos.activeColor ? 'b' : 'w', pos.castling, pos.enPassant, pos.halfmove, pos.fullmove];
+    if (!fenHasBothKings(fen) || !StockfishFenLegal(fen.UTF8String)) {
+        chLogModelStatusOnce("decoded position is not a legal FEN", state, avail);
+        return nil;
+    }
+
+    int userColor = pos.perspective;
+    if (userColor < 0) {
+        Ivar fl = class_getInstanceVariable(cls, "isFlipped");
+        userColor = (fl && (*((const uint8_t *)(__bridge const void *)board + ivar_getOffset(fl)) & 1)) ? 1 : 0;
+    }
+    if (outUserColor) *outUserColor = userColor;
+    if (outStm) *outStm = pos.activeColor;
+
+    static int sLoggedVariant = -1;
+    if (sLoggedVariant != pos.layoutVariant) {
+        sLoggedVariant = pos.layoutVariant;
+        dbg([NSString stringWithFormat:@"FEN via board model (%s layout)",
+             pos.layoutVariant == 0 ? "derived" : "scanned"]);
+    }
+    return fen;
+}
+
 static NSString *buildBotFEN(UIView *board, int *outUserColor) {
     const uint8_t *base = (const uint8_t *)(__bridge const void *)board;
 
@@ -3165,7 +3227,8 @@ static BOOL processBotBoard(UIView *board) {
             inBotGame = YES; gPuzzleCtx = YES; break;
         }
         if ([cn containsString:@"PlayBot"] || [cn containsString:@"Coach"] ||
-            [cn containsString:@"Lesson"]) { inBotGame = YES; break; }
+            [cn containsString:@"Lesson"] || [cn containsString:@"LiveGame"] ||
+            [cn containsString:@"DailyGame"]) { inBotGame = YES; break; }
         pr = [pr nextResponder];
     }
     if (!inBotGame) return NO;
@@ -3173,8 +3236,25 @@ static BOOL processBotBoard(UIView *board) {
     gOnlineGame = nil;
     gBoardView = board;
     gDrawBoard = board;
-    int userColor = 0;
-    NSString *fen = buildBotFEN(board, &userColor);
+    int userColor = 0, modelStm = -1;
+    NSString *fen = buildModelFEN(board, &userColor, &modelStm);
+    if (fen) {
+        gBotSide = modelStm;
+        gForcedFlip = userColor;
+        // a new game starts when the start position shows up again with white to move
+        static NSString *sLastModelPlacement = nil;
+        NSString *placement = [fen substringToIndex:[fen rangeOfString:@" "].location];
+        if (![placement isEqualToString:sLastModelPlacement]) {
+            sLastModelPlacement = [placement copy];
+            if (!gPuzzleCtx && modelStm == 0 &&
+                [placement isEqualToString:@"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"]) {
+                if (gAccCount > 0) resetAccuracy();
+                [gUciSeq setString:@""];
+            }
+        }
+    } else {
+        fen = buildBotFEN(board, &userColor);
+    }
     if (!fen) return YES;
 
     setMyColor(userColor, @"processBotBoard");
@@ -3187,7 +3267,7 @@ static BOOL processBotBoard(UIView *board) {
         fetchMove(fen);
     } else {
         clearArrow();
-        analyzeUserMove(fen);
+        if (!gPuzzleCtx) analyzeUserMove(fen);
     }
     return YES;
 }

@@ -21,4 +21,5 @@ Stockfish/
 # off-device tests
 tests/obj/
 tests/test_core
+tests/test_bm
 sf/

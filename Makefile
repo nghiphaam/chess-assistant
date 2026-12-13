@@ -7,7 +7,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = Chess
 
-Chess_FILES      = Tweak.xm engine.mm engine_core.cpp maia.mm
+Chess_FILES      = Tweak.xm engine.mm engine_core.cpp board_model.cpp maia.mm
 Chess_FRAMEWORKS = UIKit Foundation QuartzCore CoreML
 Chess_LIBRARIES  = substrate
 # the -D flags must match the ones libstockfish.a is built with (see build.yml): the Stockfish
