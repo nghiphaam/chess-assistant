@@ -7,10 +7,13 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = Chess
 
-Chess_FILES      = Tweak.xm engine.mm maia.mm
+Chess_FILES      = Tweak.xm engine.mm engine_core.cpp maia.mm
 Chess_FRAMEWORKS = UIKit Foundation QuartzCore CoreML
 Chess_LIBRARIES  = substrate
-Chess_CFLAGS     = -fobjc-arc -Wno-deprecated-declarations -Isf/src -std=c++17
+# the -D flags must match the ones libstockfish.a is built with (see build.yml): the Stockfish
+# headers change inline code and type layout with them
+Chess_CFLAGS     = -fobjc-arc -Wno-deprecated-declarations -Isf/src -std=c++17 \
+                   -DNDEBUG -DUSE_PTHREADS -DIS_64BIT -DUSE_POPCNT -DUSE_NEON=8
 Chess_LDFLAGS    = -Lsf/src -lstockfish -lc++
 
 # embed Maia model into the dylib (files staged at repo root by CI)

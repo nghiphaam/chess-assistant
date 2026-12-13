@@ -1,28 +1,34 @@
 #import "engine.h"
 
-#include <string>
-#include <deque>
-#include <mutex>
-#include <condition_variable>
-#include <functional>
-#include <thread>
-#include <iostream>
-#include <sstream>
-#include <cstring>
-
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
 
-#include "bitboard.h"
+#include <pthread.h>
+
+#include "engine_core.h"
 #include "misc.h"
-#include "movegen.h"
-#include "position.h"
-#include "search.h"
 #include "tune.h"
 #include "uci.h"
 
 using namespace Stockfish;
 
-static std::atomic<bool> gEngineReady{false};
+// ---- tuning knobs (uncalibrated starting points, change and measure on device) ----
+// Search threads: more threads = faster at the same depth but more heat and battery.
+#define ENGINE_THREADS_MAX      2
+// Transposition table size in MB. Memory is charged to the host app (jetsam limit).
+#define ENGINE_HASH_MB          32
+// Hard cap per search, on top of the depth limit; 0 disables it.
+#define ENGINE_MAX_MOVETIME_MS  4000
 
 namespace {
 
@@ -90,12 +96,15 @@ struct Req { std::string fen; int depth; int elo; int multipv; EngineResultBlock
 std::mutex        gReqMutex;
 std::deque<Req>   gQueue;
 bool              gBusy = false;
+bool              gNewGamePending = false;
 EngineResultBlock gPending = nil;
 Cand              gCand[MAXPV + 1];
 int               gWantPV = 1;
 
 int    gCurElo    = -1;
 int    gCurPV     = -1;
+
+std::atomic<bool> gEngineStarted{false};
 
 void resetCands() {
     for (int i = 0; i <= MAXPV; i++) gCand[i] = Cand();
@@ -113,7 +122,8 @@ void applyOptions(int elo, int multipv) {
             gIn.push(std::string("setoption name UCI_Elo value ") + std::to_string(elo) + "\n");
         } else {
             int skill = (elo - 400) * 8 / 919;
-            if (skill < 0) skill = 0; if (skill > 8) skill = 8;
+            if (skill < 0) skill = 0;
+            if (skill > 8) skill = 8;
             gIn.push("setoption name UCI_LimitStrength value false\n");
             gIn.push(std::string("setoption name Skill Level value ") + std::to_string(skill) + "\n");
         }
@@ -132,8 +142,16 @@ void startNext_locked() {
     gWantPV = r.multipv;
     resetCands();
     applyOptions(r.elo, r.multipv);
+    if (gNewGamePending) {
+        gNewGamePending = false;
+        gIn.push("ucinewgame\n");
+    }
     gIn.push(std::string("position fen ") + r.fen + "\n");
-    gIn.push(std::string("go depth ") + std::to_string(r.depth) + "\n");
+    std::string go = std::string("go depth ") + std::to_string(r.depth);
+#if ENGINE_MAX_MOVETIME_MS > 0
+    go += " movetime " + std::to_string(ENGINE_MAX_MOVETIME_MS);
+#endif
+    gIn.push(go + "\n");
 }
 
 void handleLine(const std::string &ln) {
@@ -150,6 +168,8 @@ void handleLine(const std::string &ln) {
         { std::istringstream is(ln.substr(pvp + 4)); is >> firstMove; }
         if (firstMove.empty()) return;
 
+        // gCand is shared with startNext_locked()/bestmove handling.
+        std::lock_guard<std::mutex> lk(gReqMutex);
         Cand &c = gCand[idx];
         c.move = firstMove; c.filled = true;
         size_t sp = ln.find(" score ");
@@ -157,8 +177,8 @@ void handleLine(const std::string &ln) {
             std::istringstream is(ln.substr(sp + 7));
             std::string kind; int val = 0;
             if (is >> kind >> val) {
-                if (kind == "cp")   { c.hasScore = true; c.isMate = false; c.score = val; }
-                else if (kind == "mate") { c.hasScore = true; c.isMate = true; c.score = val; }
+                if (kind == "cp")        { c.hasScore = true; c.isMate = false; c.score = val; }
+                else if (kind == "mate") { c.hasScore = true; c.isMate = true;  c.score = val; }
             }
         }
         return;
@@ -178,7 +198,7 @@ void handleLine(const std::string &ln) {
             for (int i = 1; i <= gWantPV && i <= MAXPV; i++) {
                 if (!gCand[i].filled) break;
                 EngineLine &l = out[count];
-                strncpy(l.move, gCand[i].move.c_str(), sizeof(l.move) - 1);
+                std::strncpy(l.move, gCand[i].move.c_str(), sizeof(l.move) - 1);
                 l.move[sizeof(l.move) - 1] = '\0';
                 l.hasScore = gCand[i].hasScore; l.isMate = gCand[i].isMate; l.score = gCand[i].score;
                 count++;
@@ -186,7 +206,7 @@ void handleLine(const std::string &ln) {
 
             if (count == 0) {
                 EngineLine &l = out[0];
-                strncpy(l.move, bm.c_str(), sizeof(l.move) - 1);
+                std::strncpy(l.move, bm.c_str(), sizeof(l.move) - 1);
                 l.move[sizeof(l.move) - 1] = '\0';
                 l.hasScore = false; l.isMate = false; l.score = 0;
                 count = 1;
@@ -198,16 +218,21 @@ void handleLine(const std::string &ln) {
 }
 
 void engineThread() {
+    // Search threads inherit this QoS; without it iOS may park them on efficiency cores.
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+
     static char arg0[] = "stockfish";
-    char *argv[] = { arg0, nullptr };
+    static char *argv[] = { arg0, nullptr };
 
-    Bitboards::init();
-    Position::init();
+    EngineCore::ensureInit();
 
-    static UCIEngine uci(1, argv);
+    static UCIEngine uci(CommandLine(1, argv));
     Tune::init(uci.engine_options());
 
-    gEngineReady.store(true);
+    unsigned hw = std::thread::hardware_concurrency();
+    int threads = (int)std::min<unsigned>(ENGINE_THREADS_MAX, std::max(1u, hw / 3));
+    gIn.push(std::string("setoption name Threads value ") + std::to_string(threads) + "\n");
+    gIn.push(std::string("setoption name Hash value ") + std::to_string(ENGINE_HASH_MB) + "\n");
 
     gOut.setHandler(handleLine);
     std::cin.rdbuf(&gIn);
@@ -216,67 +241,82 @@ void engineThread() {
     uci.loop();
 }
 
+bool copyOut(const std::string &s, char *out, int cap) {
+    if (!out || cap <= 0 || (int)s.size() >= cap) return false;
+    std::memcpy(out, s.c_str(), s.size() + 1);
+    return true;
 }
 
+}  // namespace
+
 extern "C" void EngineStart(void) {
-    static std::once_flag once;
-    std::call_once(once, [] {
+    bool expected = false;
+    if (gEngineStarted.compare_exchange_strong(expected, true))
         std::thread(engineThread).detach();
-    });
 }
 
 extern "C" void EngineGo(const char *fen, int depth, int elo, int multipv, EngineResultBlock done) {
     EngineStart();
-    if (multipv < 1) multipv = 1; if (multipv > MAXPV) multipv = MAXPV;
+    if (!fen) return;
+    if (multipv < 1) multipv = 1;
+    if (multipv > MAXPV) multipv = MAXPV;
+    if (depth < 1) depth = 1;
 
     std::lock_guard<std::mutex> lk(gReqMutex);
-
     while (gQueue.size() >= 4) gQueue.pop_front();
     gQueue.push_back(Req{ std::string(fen), depth, elo, multipv, [done copy] });
     startNext_locked();
 }
 
-extern "C" bool StockfishFenLegal(const char *fen) {
-    EngineStart();
-    for (int i = 0; i < 500 && !gEngineReady.load(); i++)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    if (!gEngineReady.load()) return false;
+extern "C" void EngineStop(void) {
+    std::lock_guard<std::mutex> lk(gReqMutex);
+    if (gBusy) gIn.push("stop\n");
+}
 
-    Position pos;
-    StateInfo si;
-    try {
-        pos.set(std::string(fen), false, &si);
-    } catch (...) {
-        return false;
-    }
-    if (!pos.pieces(WHITE, KING) || !pos.pieces(BLACK, KING)) return false;
-    Color us = pos.side_to_move();
-    Square oksq = pos.square<KING>(~us);
-    if (pos.attackers_to(oksq) & pos.pieces(us)) return false;
-    return true;
+extern "C" void EngineNewGame(void) {
+    std::lock_guard<std::mutex> lk(gReqMutex);
+    gNewGamePending = true;
+}
+
+extern "C" bool StockfishFenLegal(const char *fen) {
+    return fen && EngineCore::fenLegal(fen);
 }
 
 extern "C" int StockfishLegalMoves(const char *fen, char *out, int maxMoves) {
-    EngineStart();
-    for (int i = 0; i < 500 && !gEngineReady.load(); i++)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    if (!gEngineReady.load()) return 0;
-
-    Position pos;
-    StateInfo si;
-    try {
-        pos.set(std::string(fen), false, &si);
-    } catch (...) {
-        return 0;
-    }
-
+    if (!fen || !out) return 0;
     int n = 0;
-    for (const auto &m : MoveList<LEGAL>(pos)) {
+    for (const auto &u : EngineCore::legalMoves(fen)) {
         if (n >= maxMoves) break;
-        std::string u = UCIEngine::move(m, false);
         std::strncpy(out + n * 6, u.c_str(), 5);
         out[n * 6 + 5] = '\0';
         n++;
     }
     return n;
+}
+
+extern "C" bool StockfishApplyMove(const char *fen, const char *uci, char *out, int outCap) {
+    if (!fen || !uci) return false;
+    std::string res;
+    return EngineCore::applyMove(fen, uci, res) && copyOut(res, out, outCap);
+}
+
+extern "C" bool StockfishSanToUci(const char *fen, const char *san, char *out, int outCap) {
+    if (!fen || !san) return false;
+    std::string res;
+    return EngineCore::sanToUci(fen, san, res) && copyOut(res, out, outCap);
+}
+
+extern "C" bool StockfishUciToSan(const char *fen, const char *uci, char *out, int outCap) {
+    if (!fen || !uci) return false;
+    std::string res = EngineCore::uciToSan(fen, uci);
+    return !res.empty() && copyOut(res, out, outCap);
+}
+
+extern "C" bool StockfishPuzzleNextMove(const char *initialFen, const char *const *san, int sanCount,
+                                        const char *currentFen, char *outUci, int cap, int *outIndex) {
+    if (!initialFen || !currentFen || !san || sanCount <= 0 || sanCount > 400) return false;
+    std::vector<std::string> line;
+    for (int i = 0; i < sanCount; i++) line.emplace_back(san[i] ? san[i] : "");
+    std::string uci;
+    return EngineCore::nextSolutionMove(initialFen, line, currentFen, uci, outIndex) && copyOut(uci, outUci, cap);
 }

@@ -128,6 +128,50 @@ static MLMultiArray *scalarInt32(int v) {
     return a;
 }
 
+static uint64_t maiaFnv(const void *p, size_t n, uint64_t h) {
+    const uint8_t *b = (const uint8_t *)p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+static MLModel *maiaLoadCompiled(NSURL *compiled) {
+    NSError *err = nil;
+    MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
+    cfg.computeUnits = MLComputeUnitsCPUOnly;
+    MLModel *m = [MLModel modelWithContentsOfURL:compiled configuration:cfg error:&err];
+    return (m && !err) ? m : nil;
+}
+
+static NSURL *maiaCacheURL(NSString *key) {
+    NSString *base = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    if (!base.length) return nil;
+    NSString *dir = [base stringByAppendingPathComponent:@"ChessAssistant"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:[NSString stringWithFormat:@"maia_%@.mlmodelc", key]]];
+}
+
+// Compiling the mlpackage takes seconds, so the compiled model is kept in the
+// app's Caches folder, keyed by the content of the package. A cached model
+// that no longer loads (compiled by another OS version) is replaced.
+static MLModel *maiaCompileCached(NSURL *src, NSString *key) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *cache = key.length ? maiaCacheURL(key) : nil;
+    if (cache && [fm fileExistsAtPath:cache.path]) {
+        MLModel *m = maiaLoadCompiled(cache);
+        if (m) return m;
+        [fm removeItemAtURL:cache error:nil];
+    }
+    NSError *err = nil;
+    NSURL *compiled = [MLModel compileModelAtURL:src error:&err];
+    if (!compiled || err) return nil;
+    MLModel *m = maiaLoadCompiled(compiled);
+    if (m && cache) {
+        [fm removeItemAtURL:cache error:nil];
+        [fm copyItemAtURL:compiled toURL:cache error:nil];
+    }
+    return m;
+}
+
 extern "C" bool MaiaLoad(const char *mlpackagePath) {
     if (gMaiaModel) return true;
     buildMoveTables();
@@ -135,16 +179,15 @@ extern "C" bool MaiaLoad(const char *mlpackagePath) {
     @autoreleasepool {
         NSString *path = [NSString stringWithUTF8String:mlpackagePath];
         NSURL *url = [NSURL fileURLWithPath:path];
-        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return false;
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+        if (!attrs) return false;
 
-        NSError *err = nil;
-        NSURL *compiled = [MLModel compileModelAtURL:url error:&err];
-        if (!compiled || err) return false;
-
-        MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
-        cfg.computeUnits = MLComputeUnitsCPUOnly;
-        MLModel *m = [MLModel modelWithContentsOfURL:compiled configuration:cfg error:&err];
-        if (!m || err) return false;
+        const char *pc = path.fileSystemRepresentation;
+        uint64_t h = maiaFnv(pc, strlen(pc), 1469598103934665603ULL);
+        NSTimeInterval mt = [attrs.fileModificationDate timeIntervalSince1970];
+        h = maiaFnv(&mt, sizeof mt, h);
+        MLModel *m = maiaCompileCached(url, [NSString stringWithFormat:@"p%016llx", (unsigned long long)h]);
+        if (!m) return false;
         gMaiaModel = m;
     }
     return gMaiaModel != nil;
@@ -154,17 +197,10 @@ extern "C" bool MaiaAvailable(void) {
     return gMaiaModel != nil;
 }
 
-static bool MaiaLoadFromDir(NSString *dir) {
+static bool MaiaLoadFromDir(NSString *dir, NSString *key) {
     @autoreleasepool {
-        NSError *err = nil;
-        NSURL *url = [NSURL fileURLWithPath:dir];
-        NSURL *compiled = [MLModel compileModelAtURL:url error:&err];
-        if (!compiled || err) return false;
-
-        MLModelConfiguration *cfg = [[MLModelConfiguration alloc] init];
-        cfg.computeUnits = MLComputeUnitsCPUOnly;
-        MLModel *m = [MLModel modelWithContentsOfURL:compiled configuration:cfg error:&err];
-        if (!m || err) return false;
+        MLModel *m = maiaCompileCached([NSURL fileURLWithPath:dir], key);
+        if (!m) return false;
         gMaiaModel = m;
     }
     return gMaiaModel != nil;
@@ -187,6 +223,25 @@ extern "C" bool MaiaLoadEmbedded(void) {
         uint8_t *wg = (uint8_t *)getsectiondata(mh, "__TEXT", "__maia_wghts", &wLen);
         if (!mf || !md || !wg || mfLen == 0 || mdLen == 0 || wLen == 0) return false;
 
+        // identity of the embedded package: manifest + sizes + samples of both big blobs
+        uint64_t h = maiaFnv(mf, mfLen, 1469598103934665603ULL);
+        h = maiaFnv(&mdLen, sizeof mdLen, h);
+        h = maiaFnv(&wLen, sizeof wLen, h);
+        h = maiaFnv(md, std::min<unsigned long>(mdLen, 8192), h);
+        h = maiaFnv(md + mdLen - std::min<unsigned long>(mdLen, 8192), std::min<unsigned long>(mdLen, 8192), h);
+        h = maiaFnv(wg, std::min<unsigned long>(wLen, 8192), h);
+        h = maiaFnv(wg + wLen - std::min<unsigned long>(wLen, 8192), std::min<unsigned long>(wLen, 8192), h);
+        NSString *key = [NSString stringWithFormat:@"e%016llx", (unsigned long long)h];
+
+        // cache hit: no temp files, no compile
+        {
+            NSURL *cache = maiaCacheURL(key);
+            if (cache && [[NSFileManager defaultManager] fileExistsAtPath:cache.path]) {
+                MLModel *cm = maiaLoadCompiled(cache);
+                if (cm) { gMaiaModel = cm; return true; }
+            }
+        }
+
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"maia3_5m.mlpackage"];
         [fm removeItemAtPath:dir error:nil];
@@ -204,7 +259,9 @@ extern "C" bool MaiaLoadEmbedded(void) {
                                contents:[NSData dataWithBytes:wg length:wLen] attributes:nil];
         if (!ok) return false;
 
-        return MaiaLoadFromDir(dir);
+        bool loaded = MaiaLoadFromDir(dir, key);
+        [fm removeItemAtPath:dir error:nil];     // the compiled copy lives in Caches now
+        return loaded;
     }
 }
 

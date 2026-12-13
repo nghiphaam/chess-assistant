@@ -17,3 +17,8 @@ Chess-tweak-deb/
 Tweak.x.m
 sf/
 Stockfish/
+
+# off-device tests
+tests/obj/
+tests/test_core
+sf/

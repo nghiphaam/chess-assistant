@@ -15,9 +15,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Clone Stockfish 18 + fetch net
+      - name: Clone Stockfish 19 + fetch net
         run: |
-          git clone --depth 1 --branch sf_18 https://github.com/official-stockfish/Stockfish.git sf
+          git clone --depth 1 --branch sf_19 https://github.com/official-stockfish/Stockfish.git sf
           cd sf/src && make net && ls -la *.nnue
 
       - name: Cross-compile Stockfish for iOS arm64 -> libstockfish.a
@@ -70,6 +70,6 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest "$DEB" \
             --title "Chess Assistant (rolling build)" \
-            --notes "Rolling dev build. Use the v2.5.2 release for the stable download." \
+            --notes "Rolling dev build. Use the v2.6.0 release for the stable download." \
             --prerelease
-          gh release upload v2.5.2 "$DEB" --clobber || true
+          gh release upload v2.6.0 "$DEB" --clobber || true

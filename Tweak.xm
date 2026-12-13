@@ -82,24 +82,51 @@ static BOOL gSkipNextTap = NO;
 
 static NSMutableArray *gLog;
 static NSString *gLogPath = nil;
-static void dbg(NSString *msg) {
-    if (!gLog) gLog = [NSMutableArray array];
-    NSString *line = [NSString stringWithFormat:@"[%@] %@",
-        [NSDateFormatter localizedStringFromDate:[NSDate date]
-            dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterMediumStyle], msg];
-    [gLog addObject:line];
-    while (gLog.count > 200) [gLog removeObjectAtIndex:0];
+static dispatch_queue_t gLogQueue;
+static FILE *gLogFile = NULL;
 
+// All log state lives on one serial queue: dbg() is called from the main thread, the
+// engine/Maia callbacks and loader threads, and costs the caller one dispatch.
+static void logInit(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        gLogQueue = dispatch_queue_create("chessassist.log", DISPATCH_QUEUE_SERIAL);
+        gLog = [NSMutableArray array];
         gLogPath = [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
                     stringByAppendingPathComponent:@"chessassist.log"];
-        [@"" writeToFile:gLogPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        if (gLogPath) gLogFile = fopen(gLogPath.fileSystemRepresentation, "w");
     });
-    if (gLogPath) {
-        FILE *fp = fopen(gLogPath.fileSystemRepresentation, "a");
-        if (fp) { fputs([line UTF8String], fp); fputc('\n', fp); fclose(fp); }
-    }
+}
+
+static void dbg(NSString *msg) {
+    logInit();
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char ts[16];
+    strftime(ts, sizeof ts, "%H:%M:%S", &tmv);
+    NSString *line = [NSString stringWithFormat:@"[%s] %@", ts, msg ?: @""];
+    dispatch_async(gLogQueue, ^{
+        [gLog addObject:line];
+        while (gLog.count > 200) [gLog removeObjectAtIndex:0];
+        if (gLogFile) {
+            fputs(line.UTF8String, gLogFile);
+            fputc('\n', gLogFile);
+            fflush(gLogFile);
+        }
+    });
+}
+
+static NSArray *logSnapshot(void) {
+    logInit();
+    __block NSArray *snap = nil;
+    dispatch_sync(gLogQueue, ^{ snap = [gLog copy]; });
+    return snap;
+}
+
+static void logClear(void) {
+    logInit();
+    dispatch_sync(gLogQueue, ^{ [gLog removeAllObjects]; });
 }
 
 static void savePrefs(void) {
@@ -783,7 +810,8 @@ static void showAC(UIAlertController *ac) {
 static UIView *findBoardArea(UIView *view, int depth);
 
 static void showDebugLog(void) {
-    NSString *logStr = gLog.count ? [gLog componentsJoinedByString:@"\n"] : @"No entries.";
+    NSArray *logLines = logSnapshot();
+    NSString *logStr = logLines.count ? [logLines componentsJoinedByString:@"\n"] : @"No entries.";
     UIAlertController *ac = [UIAlertController
         alertControllerWithTitle:@"Debug Log"
         message:logStr
@@ -794,7 +822,7 @@ static void showDebugLog(void) {
             hideMenu();
         }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Clear" style:UIAlertActionStyleDestructive
-        handler:^(UIAlertAction *_) { [gLog removeAllObjects]; hideMenu(); }]];
+        handler:^(UIAlertAction *_) { logClear(); hideMenu(); }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel
         handler:^(UIAlertAction *_) { hideMenu(); }]];
     showAC(ac);
@@ -803,7 +831,7 @@ static void showDebugLog(void) {
 static void showCredits(void) {
     UIAlertController *ac = [UIAlertController
         alertControllerWithTitle:@"Chess Assistant"
-        message:@"Made by @epicccccc\n\nYouTube: @epicccccc\nDiscord: itzzace.\n\nSF18 + Auto Play by Yousseif\nGitHub: usif-x"
+        message:@"Made by @epicccccc\n\nYouTube: @epicccccc\nDiscord: itzzace.\n\nSF19 + Auto Play by Yousseif\nGitHub: usif-x"
         preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *_) { hideMenu(); }]];
@@ -1459,7 +1487,7 @@ static void clampGeloToActiveRange(void) {
         [_stack addArrangedSubview:[self sectionLabel:@"Engine"]];
         int eloCnt = 0; const NSInteger *eloLvls = activeEloLevels(&eloCnt);
 
-        UISegmentedControl *engSeg = [[UISegmentedControl alloc] initWithItems:@[@"SF18", @"MAIA"]];
+        UISegmentedControl *engSeg = [[UISegmentedControl alloc] initWithItems:@[@"SF19", @"MAIA"]];
         engSeg.selectedSegmentIndex = gUseMaia ? 1 : 0;
         [self styleSeg:engSeg];
         [engSeg addTarget:self action:@selector(engSeg:) forControlEvents:UIControlEventValueChanged];
@@ -1649,7 +1677,7 @@ static void clampGeloToActiveRange(void) {
     clampGeloToActiveRange();
     savePrefs(); gLastFen = nil;
     if (gUseMaia) ensureMaiaLoaded();
-    dbg([NSString stringWithFormat:@"engine: %@ — strength range %@", gUseMaia ? @"MAIA" : @"SF18",
+    dbg([NSString stringWithFormat:@"engine: %@ — strength range %@", gUseMaia ? @"MAIA" : @"SF19",
          gUseMaia ? @"900–2000 (human-like)" : @"400–3500"]);
     [self populate];
 }
@@ -1843,13 +1871,12 @@ static void removeEvalBar(void) {
 }
 
 static void updateEvalBar(void) {
-    removeEvalBar();
     UIView *board = gDrawBoard ?: gBoardView ?: gBotBoard;
-    if (!gShowEvalBar || !gBarHave || !board || !board.window || !isBoardOnScreen(board)) return;
+    if (!gShowEvalBar || !gBarHave || !board || !board.window || !isBoardOnScreen(board)) { removeEvalBar(); return; }
 
     CGFloat barH = 16;
     CGRect bF = board.bounds;
-    if (bF.size.width < 60) return;
+    if (bF.size.width < 60) { removeEvalBar(); return; }
     BOOL masked = board.layer.masksToBounds;
 
     // horizontal bar sitting above the board, raised by an extra bar-height so
@@ -1869,6 +1896,17 @@ static void updateEvalBar(void) {
         txt = [NSString stringWithFormat:@"%+.1f", gBarWhiteEval];
     }
     UIColor *txtColor = frac >= 0.5 ? UIColor.blackColor : UIColor.whiteColor;
+
+    // layoutSubviews fires constantly while pieces animate: rebuild only when something changed
+    static __weak UIView *sBarBoard = nil;
+    static CGRect sBarRect;
+    static double sBarFrac = -1;
+    static NSString *sBarTxt = nil;
+    CALayer *firstBarLayer = gEvalBarLayers.firstObject;
+    if (firstBarLayer && firstBarLayer.superlayer == board.layer && sBarBoard == board &&
+        CGRectEqualToRect(sBarRect, bar) && sBarFrac == frac && [sBarTxt isEqualToString:txt]) return;
+    removeEvalBar();
+    sBarBoard = board; sBarRect = bar; sBarFrac = frac; sBarTxt = [txt copy];
 
     if (!gEvalBarLayers) gEvalBarLayers = [NSMutableArray array];
 
@@ -2105,9 +2143,9 @@ static BOOL playMoveOnBoard(NSString *uci, NSString *fenSnap, UIView *preferredB
     return YES;
 }
 
-static void tryAutoPlay(NSString *bestmove, NSString *altMove, NSString *fenSnap, UIView *preferredBoard) {
+// exact = play bestmove as given (puzzles: a deliberate second-best would fail the puzzle)
+static void tryAutoPlayEx(NSString *bestmove, NSString *altMove, NSString *fenSnap, UIView *preferredBoard, BOOL exact) {
     if (!gAutoPlay || !gEnabled) return;
-    if (gPuzzleCtx) return;
     if (bestmove.length < 4) return;
     if (!fenSnap.length || [fenSnap isEqualToString:gLastAutoPlayed]) return;
 
@@ -2116,7 +2154,7 @@ static void tryAutoPlay(NSString *bestmove, NSString *altMove, NSString *fenSnap
     if (snapSide < 0 || snapSide != gMyColor) { dbg(@"autoplay: not our turn, skip"); return; }
 
     NSString *chosen = bestmove;
-    if (gAutoPlaySecondBest && altMove.length >= 4 && ![altMove isEqualToString:bestmove]) {
+    if (!exact && gAutoPlaySecondBest && altMove.length >= 4 && ![altMove isEqualToString:bestmove]) {
         uint32_t chance = (uint32_t)MAX(0, MIN(100, (int)gAutoPlaySecondBestPct));
         if (chance > 0 && arc4random_uniform(100) < chance) chosen = altMove;
     }
@@ -2152,6 +2190,12 @@ static void tryAutoPlay(NSString *bestmove, NSString *altMove, NSString *fenSnap
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), weakAttempt);
+}
+
+static BOOL gLegacyPuzzleActive = NO;
+
+static void tryAutoPlay(NSString *bestmove, NSString *altMove, NSString *fenSnap, UIView *preferredBoard) {
+    tryAutoPlayEx(bestmove, altMove, fenSnap, preferredBoard, gPuzzleCtx || gLegacyPuzzleActive);
 }
 
 static void applyEngineResult(NSString *bestmove, NSArray *extraMoves, BOOL isMate, int mateIn,
@@ -2415,13 +2459,20 @@ static void fetchMove(NSString *fen) {
     if (!gEnabled || !fen.length) return;
     if (!fenHasBothKings(fen)) return;
     if (!StockfishFenLegal([fen UTF8String])) { dbg(@"skip illegal pos"); return; }
-    if (isInitialStartFEN(fen)) gLastAutoPlayed = nil;
+    if (isInitialStartFEN(fen)) {
+        gLastAutoPlayed = nil;
+        if (![fen isEqualToString:gLastFen]) EngineNewGame();
+    }
     if ([fen isEqualToString:gLastFen]) return;
 
     if (gFetching && gLastFetch && [[NSDate date] timeIntervalSinceDate:gLastFetch] > 5.0) {
         gFetching = NO;
     }
-    if (gFetching) { gPendingFen = [fen copy]; return; }
+    if (gFetching) {
+        gPendingFen = [fen copy];
+        if (!gUseMaia) EngineStop();      // the running search is for a position that is already gone
+        return;
+    }
 
     gLastFen = [fen copy];
     gFetching = YES;
@@ -2451,6 +2502,8 @@ static void fetchMove(NSString *fen) {
                         NSString *next = [gPendingFen copy];
                         gPendingFen = nil;
                         dispatch_async(dispatch_get_main_queue(), ^{ fetchMove(next); });
+                        dbg(@"stale resp (newer position pending)");
+                        return;
                     } else {
                         gPendingFen = nil;
                     }
@@ -2497,7 +2550,8 @@ static void fetchMove(NSString *fen) {
     EngineGo([fen UTF8String], (int)depth, (int)gElo, multipv,
              ^(const EngineLine *lines, int count) {
 
-        int pick = (count > 0) ? humanizedPickIndex(lines, count, (int)gElo) : 0;
+        // puzzles need the best move, never a humanized one
+        int pick = (count > 0 && !(gPuzzleCtx || gLegacyPuzzleActive)) ? humanizedPickIndex(lines, count, (int)gElo) : 0;
         if (pick > 0) dbg([NSString stringWithFormat:@"humanized: played #%d of %d", pick + 1, count]);
         NSString *bm = (count > 0) ? [NSString stringWithUTF8String:lines[pick].move] : nil;
         BOOL hasScore = (count > 0) ? lines[0].hasScore : NO;
@@ -2528,9 +2582,12 @@ static void fetchMove(NSString *fen) {
         dispatch_async(dispatch_get_main_queue(), ^{
             gFetching = NO;
             if (gPendingFen && ![gPendingFen isEqualToString:gLastFen]) {
+                // a newer position is waiting: this result is stale, never draw or play it
                 NSString *next = [gPendingFen copy];
                 gPendingFen = nil;
                 dispatch_async(dispatch_get_main_queue(), ^{ fetchMove(next); });
+                dbg(@"stale resp (newer position pending)");
+                return;
             } else {
                 gPendingFen = nil;
             }
@@ -2681,6 +2738,7 @@ static id findOnlineGame(UIView *board) {
 }
 
 static BOOL drivePuzzle(UIView *board);
+static BOOL driveLegacyPuzzle(UIView *board);
 
 static void enginePollTick(void) {
     if (!gEnabled) return;
@@ -2697,7 +2755,9 @@ static void enginePollTick(void) {
         resetAccuracy();
     }
 
+    if (gLegacyPuzzleActive && !(gPuzzleBoard && isBoardOnScreen(gPuzzleBoard))) gLegacyPuzzleActive = NO;
     if (gPuzzleBoard && isBoardOnScreen(gPuzzleBoard)) {
+        if (driveLegacyPuzzle(gPuzzleBoard)) return;
         if (drivePuzzle(gPuzzleBoard)) return;
     }
 
@@ -3142,6 +3202,85 @@ static UIView *resolveDrawBoard(UIView *v) {
     return v;
 }
 
+// Piece labels look like "White Pawn on e4" ("%1$@ %2$@ on %3$@" in the app's accessibility
+// strings). Colour and piece names are taken from the app's own localisation, with English as
+// fallback, so the parser does not depend on the device language or on the exact word order.
+static NSArray<NSString *> *chNameVariants(NSString *key, NSString *english) {
+    static NSBundle *locBundle = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *dir = [[NSBundle mainBundle].privateFrameworksPath
+                         stringByAppendingPathComponent:@"ChessLocalization.framework"];
+        locBundle = [NSBundle bundleWithPath:dir];
+    });
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithObject:english.lowercaseString];
+    NSString *loc = [locBundle localizedStringForKey:key value:@"" table:@"accessibility"];
+    if (loc.length && ![loc isEqualToString:key]) {
+        NSString *l = loc.lowercaseString;
+        if (![out containsObject:l]) [out addObject:l];
+    }
+    return out;
+}
+
+static BOOL chParsePieceLabel(NSString *label, char *outPiece, BOOL *outWhite, int *outFile, int *outRank) {
+    static NSArray<NSString *> *colors[2];
+    static NSArray<NSString *> *pieces[6];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        colors[0] = chNameVariants(@"accessibility_color_white", @"White");
+        colors[1] = chNameVariants(@"accessibility_color_black", @"Black");
+        pieces[0] = chNameVariants(@"accessibility_piece_pawn",   @"Pawn");
+        pieces[1] = chNameVariants(@"accessibility_piece_knight", @"Knight");
+        pieces[2] = chNameVariants(@"accessibility_piece_bishop", @"Bishop");
+        pieces[3] = chNameVariants(@"accessibility_piece_rook",   @"Rook");
+        pieces[4] = chNameVariants(@"accessibility_piece_queen",  @"Queen");
+        pieces[5] = chNameVariants(@"accessibility_piece_king",   @"King");
+    });
+    static const char kLetters[6] = { 'P', 'N', 'B', 'R', 'Q', 'K' };
+
+    NSString *t = label.lowercaseString;
+
+    // square = last token that is exactly file+rank
+    NSArray<NSString *> *tokens = [t componentsSeparatedByCharactersInSet:
+                                   [[NSCharacterSet alphanumericCharacterSet] invertedSet]];
+    int file = -1, rank = -1;
+    for (NSInteger i = (NSInteger)tokens.count - 1; i >= 0; i--) {
+        NSString *tk = tokens[i];
+        if (tk.length != 2) continue;
+        unichar ff = [tk characterAtIndex:0], rr = [tk characterAtIndex:1];
+        if (ff >= 'a' && ff <= 'h' && rr >= '1' && rr <= '8') { file = ff - 'a'; rank = rr - '1'; break; }
+    }
+    if (file < 0) return NO;
+
+    int colorIdx = -1;
+    for (int c = 0; c < 2; c++) {
+        for (NSString *n in colors[c]) {
+            if (n.length && [t containsString:n]) {
+                if (colorIdx >= 0 && colorIdx != c) return NO;      // ambiguous
+                colorIdx = c;
+            }
+        }
+    }
+    if (colorIdx < 0) return NO;
+
+    int pieceIdx = -1;
+    for (int p = 0; p < 6; p++) {
+        for (NSString *n in pieces[p]) {
+            if (n.length && [t containsString:n]) {
+                if (pieceIdx >= 0 && pieceIdx != p) return NO;      // ambiguous
+                pieceIdx = p;
+            }
+        }
+    }
+    if (pieceIdx < 0) return NO;
+
+    *outPiece = kLetters[pieceIdx];
+    *outWhite = (colorIdx == 0);
+    *outFile = file;
+    *outRank = rank;
+    return YES;
+}
+
 static NSString *buildPuzzleFENFromLabels(UIView *board) {
     if (!board || !board.window) return nil;
     CGRect boardRect = [board convertRect:board.bounds toView:nil];
@@ -3159,47 +3298,52 @@ static NSString *buildPuzzleFENFromLabels(UIView *board) {
     double wY = 0, bY = 0;
     int wN = 0, bN = 0;
 
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:board.window];
-    int visited = 0;
-    while (stack.count && visited < 5000) {
-        UIView *vw = [stack lastObject];
-        [stack removeLastObject];
-        visited++;
-        for (UIView *sub in vw.subviews) [stack addObject:sub];
+    // Pieces are found through their accessibility labels, from the views under the board
+    // and from the board's accessibility elements. Start at the board (cheap); only walk
+    // the whole window when that finds nothing.
+    NSMutableArray<NSArray *> *recs = [NSMutableArray array];   // @[label, @(midY)]
+    NSArray<UIView *> *roots = board.window ? @[board, board.window] : @[board];
+    for (UIView *root in roots) {
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+        int visited = 0;
+        int limit = (root == board) ? 1500 : 5000;
+        while (stack.count && visited < limit) {
+            UIView *vw = [stack lastObject];
+            [stack removeLastObject];
+            visited++;
+            for (UIView *sub in vw.subviews) [stack addObject:sub];
 
-        NSString *al = nil;
-        @try { al = vw.accessibilityLabel; } @catch (NSException *e) {}
-        if (al.length < 7) continue;
-        BOOL white;
-        if ([al hasPrefix:@"White "]) white = YES;
-        else if ([al hasPrefix:@"Black "]) white = NO;
-        else continue;
+            NSString *al = nil;
+            @try { al = vw.accessibilityLabel; } @catch (NSException *e) {}
+            if (al.length >= 6 && al.length <= 80) {
+                CGRect wf = [vw convertRect:vw.bounds toView:nil];
+                if (CGRectContainsPoint(boardRect, CGPointMake(CGRectGetMidX(wf), CGRectGetMidY(wf))))
+                    [recs addObject:@[al, @(CGRectGetMidY(wf))]];
+            }
+            NSArray *els = nil;
+            @try { els = vw.accessibilityElements; } @catch (NSException *e) {}
+            for (id el in els) {
+                if (recs.count > 400) break;
+                if ([el isKindOfClass:[UIView class]]) continue;
+                NSString *l = nil; CGRect fr = CGRectZero;
+                @try { l = [el accessibilityLabel]; fr = [el accessibilityFrame]; } @catch (NSException *e) { continue; }
+                if (l.length < 6 || l.length > 80) continue;
+                if (CGRectContainsPoint(boardRect, CGPointMake(CGRectGetMidX(fr), CGRectGetMidY(fr))))
+                    [recs addObject:@[l, @(CGRectGetMidY(fr))]];
+            }
+        }
+        if (recs.count >= 2) break;
+    }
 
-        NSString *rest = [al substringFromIndex:6];
-        if (rest.length < 3) continue;
-        NSString *sq = [rest substringFromIndex:rest.length - 2];
-        NSString *pieceName = [rest substringToIndex:rest.length - 2];
-        unichar ff = [sq characterAtIndex:0], rr = [sq characterAtIndex:1];
-        if (ff < 'a' || ff > 'h' || rr < '1' || rr > '8') continue;
-
-        CGRect wf = [vw convertRect:vw.bounds toView:nil];
-        if (!CGRectContainsPoint(boardRect, CGPointMake(CGRectGetMidX(wf), CGRectGetMidY(wf)))) continue;
-
-        char pc = 0;
-        if ([pieceName isEqualToString:@"Pawn"])   pc = 'P';
-        else if ([pieceName isEqualToString:@"Knight"]) pc = 'N';
-        else if ([pieceName isEqualToString:@"Bishop"]) pc = 'B';
-        else if ([pieceName isEqualToString:@"Rook"])   pc = 'R';
-        else if ([pieceName isEqualToString:@"Queen"])  pc = 'Q';
-        else if ([pieceName isEqualToString:@"King"])   pc = 'K';
-        else continue;
+    for (NSArray *rec in recs) {
+        char pc = 0; int file = 0, rank = 0; BOOL white = YES;
+        if (!chParsePieceLabel(rec[0], &pc, &white, &file, &rank)) continue;
         if (!white) pc = (char)tolower(pc);
-
-        int file = ff - 'a', rank = rr - '1';
+        double midY = [rec[1] doubleValue];
         bd[rank][file] = pc;
         count++;
-        if (white) { wY += CGRectGetMidY(wf); wN++; }
-        else       { bY += CGRectGetMidY(wf); bN++; }
+        if (white) { wY += midY; wN++; }
+        else       { bY += midY; bN++; }
     }
     if (count < 2 || count > 32) return nil;
 
@@ -3243,6 +3387,129 @@ static NSString *buildPuzzleFENFromLabels(UIView *board) {
     if (!okW && !okB) return nil;
     double wAvg = wN ? wY / wN : 0, bAvg = bN ? bY / bN : 0;
     return (bN && wN && bAvg > wAvg) ? fenB : fenW;
+}
+
+#pragma mark - Legacy (Objective-C) puzzle boards: exact FEN and the known solution
+
+// Rated puzzles, Puzzle Rush and the learning puzzles keep their puzzle (a CHTactic) on the
+// screen's view controller: initialFEN plus solutionMoves (SAN). The board itself (CHBoardView)
+// can print its current position with fenForCurrentPosition:flipped: (first BOOL = Chess960
+// castling notation, second = mirrored board). Both are read through the Objective-C runtime and
+// every result is validated before use, so a build where they are missing falls back to the
+// label reader and then to the engine.
+static id chFindTactic(UIView *board, BOOL *puzzleCtx) {
+    if (puzzleCtx) *puzzleCtx = NO;
+    SEL solSel = NSSelectorFromString(@"solutionMoves");
+    NSArray<NSString *> *getters = @[@"currentPuzzle", @"currentTactic", @"tactic"];
+    UIResponder *r = board;
+    for (int depth = 0; depth < 24 && r; depth++, r = [r nextResponder]) {
+        NSString *cn = NSStringFromClass([r class]);
+        if ([cn containsString:@"Puzzle"] || [cn containsString:@"Tactic"] || [cn containsString:@"Rush"]) {
+            if (puzzleCtx) *puzzleCtx = YES;
+        }
+        for (NSString *g in getters) {
+            SEL sel = NSSelectorFromString(g);
+            if (![r respondsToSelector:sel]) continue;
+            @try {
+                id t = ((id (*)(id, SEL))objc_msgSend)(r, sel);
+                if (t && [t respondsToSelector:solSel]) {
+                    if (puzzleCtx) *puzzleCtx = YES;
+                    return t;
+                }
+            } @catch (NSException *e) {}
+        }
+    }
+    return nil;
+}
+
+static NSString *chLegacyBoardFEN(UIView *board) {
+    SEL sel = NSSelectorFromString(@"fenForCurrentPosition:flipped:");
+    if (![board respondsToSelector:sel]) return nil;
+    NSString *fen = nil;
+    @try {
+        fen = ((NSString *(*)(id, SEL, BOOL, BOOL))objc_msgSend)(board, sel, NO, NO);
+    } @catch (NSException *e) { return nil; }
+    if (![fen isKindOfClass:[NSString class]] || fen.length < 20 || fen.length > 100) return nil;
+    if (!fenHasBothKings(fen) || !StockfishFenLegal(fen.UTF8String)) return nil;
+    return fen;
+}
+
+static BOOL driveLegacyPuzzle(UIView *board) {
+    if (!board || !board.window || !isBoardOnScreen(board)) return NO;
+    NSString *fen = chLegacyBoardFEN(board);
+    if (!fen.length) return NO;
+    BOOL ctx = NO;
+    id tactic = chFindTactic(board, &ctx);
+    if (!ctx) return NO;
+
+    gPuzzleCtx = YES;
+    gLegacyPuzzleActive = YES;
+    gForcedFlip = -1;
+    gDrawBoard = board;
+
+    // the solver always sits at the bottom of the board
+    BOOL flipped = detectBoardFlipped(board);
+    int userColor = flipped ? 1 : 0;
+    setMyColor(userColor, @"legacyPuzzle");
+
+    static NSString *sLastFen = nil;
+    if ([fen isEqualToString:sLastFen]) return YES;
+    sLastFen = [fen copy];
+
+    int stm = fenSideToMove(fen);
+    parseFEN(fen);
+    if (stm != userColor) {              // the opponent's reply is still to come
+        clearArrow();
+        return YES;
+    }
+
+    gLastFen = [fen copy];
+    dbg([NSString stringWithFormat:@"PUZZLE FEN (board): %@", fen]);
+
+    NSString *initial = nil;
+    NSArray *solution = nil;
+    @try {
+        if (tactic) {
+            initial = ((NSString *(*)(id, SEL))objc_msgSend)(tactic, NSSelectorFromString(@"initialFEN"));
+            solution = ((NSArray *(*)(id, SEL))objc_msgSend)(tactic, NSSelectorFromString(@"solutionMoves"));
+        }
+    } @catch (NSException *e) { initial = nil; solution = nil; }
+
+    if ([initial isKindOfClass:[NSString class]] && [solution isKindOfClass:[NSArray class]] &&
+        solution.count > 0 && solution.count <= 400) {
+        const char *toks[400];
+        int n = 0;
+        for (id o in solution) {
+            if (![o isKindOfClass:[NSString class]]) { n = 0; break; }
+            toks[n++] = [(NSString *)o UTF8String];
+        }
+        char uciBuf[8];
+        int idx = -1;
+        if (n > 0 && StockfishPuzzleNextMove(initial.UTF8String, toks, n, fen.UTF8String,
+                                             uciBuf, sizeof uciBuf, &idx)) {
+            NSString *uci = [NSString stringWithUTF8String:uciBuf];
+            dbg([NSString stringWithFormat:@"puzzle solution move #%d: %@", idx, uci]);
+            gHasEval = YES;
+            gBarHave = NO;
+            updateFloatBtn(@"✓");
+            drawArrowsOnBoard(@[@{@"move": uci, @"eval": @(99), @"rank": @0, @"label": @"✓"}], board, flipped);
+            tryAutoPlayEx(uci, nil, fen, board, YES);
+            return YES;
+        }
+        dbg(@"puzzle: position is not on the solution line, using the engine");
+    }
+
+    fetchMove(fen);
+    return YES;
+}
+
+static BOOL chLegacyPuzzleLayout(UIView *board) {
+    if (![board respondsToSelector:NSSelectorFromString(@"fenForCurrentPosition:flipped:")]) return NO;
+    BOOL ctx = NO;
+    chFindTactic(board, &ctx);
+    if (!ctx) return NO;
+    gPuzzleBoard = board;
+    return driveLegacyPuzzle(board);
 }
 
 static BOOL drivePuzzle(UIView *board) {
@@ -3292,6 +3559,9 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
     gLastLayoutCheck = now;
 
     if (processBotBoard(boardSelf)) gBotSeen = [NSDate date];
+
+    // ObjC puzzle boards give an exact FEN and the solution; the generic discovery below is not needed
+    if (chLegacyPuzzleLayout(boardSelf)) return;
 
     @try {
         typedef id (*IdGetter)(id, SEL);
@@ -3558,7 +3828,7 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
             if (![chainLog isEqualToString:gLastFailChain]) shouldLog = YES;
             if (gLastFailLog && [[NSDate date] timeIntervalSinceDate:gLastFailLog] > 10.0) shouldLog = YES;
             if (!gLastFailLog) shouldLog = YES;
-            if ([chainLog containsString:@"Puzzle"] && [NSStringFromClass([self class]) hasPrefix:@"CH"]) {
+            if ([chainLog containsString:@"Puzzle"] && ![NSStringFromClass([self class]) hasPrefix:@"SwiftChessBoard"]) {
                 gPuzzleBoard = (UIView *)self;
                 if (drivePuzzle((UIView *)self)) return;
             }
@@ -3591,10 +3861,29 @@ static void hook_layoutSubviews(id self, SEL _cmd) {
 }
 
 typedef void (*OrigSetEncoded)(id, SEL, NSString *);
-static OrigSetEncoded gOrigSetEncoded = NULL;
+// one original IMP per hooked class (CHLiveGame and CHRCNGame both implement the setter)
+static NSMutableDictionary<NSString *, NSValue *> *gOrigSetEncodedByClass = nil;
+
+static BOOL chClassOwnsMethod(Class cls, SEL sel) {
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(cls, &n);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < n; i++) {
+        if (method_getName(ms[i]) == sel) { found = YES; break; }
+    }
+    free(ms);
+    return found;
+}
 
 static void hook_setEncodedMoves(id self, SEL _cmd, NSString *encoded) {
-    if (gOrigSetEncoded) gOrigSetEncoded(self, _cmd, encoded);
+    for (Class c = [self class]; c; c = class_getSuperclass(c)) {
+        NSValue *v = gOrigSetEncodedByClass[NSStringFromClass(c)];
+        if (!v) continue;
+        OrigSetEncoded o = NULL;
+        [v getValue:&o];
+        if (o) o(self, _cmd, encoded);
+        break;
+    }
     if (!gEnabled) return;
     if (!encoded) encoded = @"";
     @try {
@@ -3620,13 +3909,10 @@ static void hook_setEncodedMoves(id self, SEL _cmd, NSString *encoded) {
     }
 }
 
-@interface CHAppDelegate : NSObject
-- (void)applicationDidBecomeActive:(id)app;
-@end
-
-%hook CHAppDelegate
-- (void)applicationDidBecomeActive:(id)app {
-    %orig;
+// Chess.com 4.10.43 uses the UIScene lifecycle (CHSceneDelegate): CHAppDelegate no longer
+// implements applicationDidBecomeActive:, so hooking it never fires. The notification works
+// for both lifecycles.
+static void chOnAppActive(void) {
     loadPrefs();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -3644,7 +3930,6 @@ static void hook_setEncodedMoves(id self, SEL _cmd, NSString *encoded) {
         }
     });
 }
-%end
 
 static void installBoardHooks(void) {
     NSArray *boardClassNames = @[
@@ -3774,15 +4059,19 @@ static void installBoardHooks(void) {
         unsigned int count = 0;
         Class *classes = objc_copyClassList(&count);
         SEL target = NSSelectorFromString(@"setEncodedMoves:");
+        if (!gOrigSetEncodedByClass) gOrigSetEncodedByClass = [NSMutableDictionary dictionary];
         for (unsigned int i = 0; i < count; i++) {
-            if (class_getInstanceMethod(classes[i], target)) {
-                NSString *name = NSStringFromClass(classes[i]);
-                if ([name hasPrefix:@"UI"] || [name hasPrefix:@"NS"] || [name hasPrefix:@"_"]) continue;
-                MSHookMessageEx(classes[i], target, (IMP)hook_setEncodedMoves, (IMP *)&gOrigSetEncoded);
-                dbg([NSString stringWithFormat:@"HOOKED setEncodedMoves: on %@", name]);
-                sEncodedHooked = YES;
-                break;
-            }
+            // the game models only (CHLiveGame, CHRCNGame); CHExplorerViewController has the setter too
+            // but is not a live game
+            NSString *name = NSStringFromClass(classes[i]);
+            if (![name hasPrefix:@"CH"] || ![name hasSuffix:@"Game"]) continue;
+            if (!chClassOwnsMethod(classes[i], target)) continue;
+            OrigSetEncoded orig = NULL;
+            MSHookMessageEx(classes[i], target, (IMP)hook_setEncodedMoves, (IMP *)&orig);
+            if (!orig) continue;
+            gOrigSetEncodedByClass[name] = [NSValue valueWithBytes:&orig objCType:@encode(OrigSetEncoded)];
+            dbg([NSString stringWithFormat:@"HOOKED setEncodedMoves: on %@", name]);
+            sEncodedHooked = YES;
         }
         free(classes);
     }
@@ -3792,8 +4081,19 @@ static void installBoardHooks(void) {
     gLoadTime = [NSDate date];
     gOrigLayouts = [NSMutableDictionary dictionary];
     loadPrefs();
-    dbg(@"loaded v2.5.2 (SF18 + Maia3)");
+    dbg(@"loaded v2.6.0 (SF19 + Maia3, Chess.com 4.10.43)");
     EngineStart();
+
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) { chOnAppActive(); }];
+    // already active by the time the tweak finished loading (late injection): run the setup once
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIApplication *app = [UIApplication sharedApplication];
+        if (app && app.applicationState == UIApplicationStateActive && !gBtnWin) chOnAppActive();
+    });
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSArray *candidates = maiaCandidatePaths();
