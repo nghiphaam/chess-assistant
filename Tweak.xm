@@ -2758,7 +2758,11 @@ static void enginePollTick(void) {
         resetAccuracy();
     }
 
-    if (gLegacyPuzzleActive && !(gPuzzleBoard && isBoardOnScreen(gPuzzleBoard))) gLegacyPuzzleActive = NO;
+    if (gLegacyPuzzleActive && !(gPuzzleBoard && isBoardOnScreen(gPuzzleBoard))) {
+        // left the puzzle screen: later games (live, bot) must not inherit the puzzle flags
+        gLegacyPuzzleActive = NO;
+        gPuzzleCtx = NO;
+    }
     if (gPuzzleBoard && isBoardOnScreen(gPuzzleBoard)) {
         if (driveLegacyPuzzle(gPuzzleBoard)) return;
         if (drivePuzzle(gPuzzleBoard)) return;
@@ -3606,7 +3610,8 @@ static BOOL driveLegacyPuzzle(UIView *board) {
         return YES;
     }
 
-    gLastFen = [fen copy];
+    // gLastFen is NOT set here: fetchMove() ignores a position equal to gLastFen, which made the
+    // engine fallback below a silent no-op. It is set where a solution move is applied.
     dbg([NSString stringWithFormat:@"PUZZLE FEN (board): %@", fen]);
 
     NSString *initial = nil;
@@ -3632,6 +3637,7 @@ static BOOL driveLegacyPuzzle(UIView *board) {
                                              uciBuf, sizeof uciBuf, &idx)) {
             NSString *uci = [NSString stringWithUTF8String:uciBuf];
             dbg([NSString stringWithFormat:@"puzzle solution move #%d: %@", idx, uci]);
+            gLastFen = [fen copy];
             gHasEval = YES;
             gBarHave = NO;
             updateFloatBtn(@"✓");
@@ -3640,6 +3646,14 @@ static BOOL driveLegacyPuzzle(UIView *board) {
             return YES;
         }
         dbg(@"puzzle: position is not on the solution line, using the engine");
+    } else if (!tactic) {
+        dbg([NSString stringWithFormat:@"puzzle: no tactic object on this screen, using the engine | %@",
+             chChainDescription(board, 30)]);
+    } else {
+        dbg([NSString stringWithFormat:@"puzzle: tactic %@ has no usable solution (initialFEN=%@ solutionMoves=%@ count=%lu), using the engine",
+             NSStringFromClass([tactic class]), initial ? NSStringFromClass([initial class]) : @"nil",
+             solution ? NSStringFromClass([solution class]) : @"nil",
+             (unsigned long)([solution isKindOfClass:[NSArray class]] ? solution.count : 0)]);
     }
 
     fetchMove(fen);
