@@ -15,6 +15,11 @@ extern "C" {
 
 void EngineStart(void);
 
+// Receives engine output that is not a search line (banner, "info string ..." such as network
+// loading problems) and a few lifecycle messages. Rate limited to 200 lines per run.
+typedef void (^EngineLogBlock)(const char *line);
+void EngineSetLog(EngineLogBlock log);
+
 // Queues a search. At most 4 requests wait; older ones are dropped silently.
 void EngineGo(const char *fen, int depth, int elo, int multipv, EngineResultBlock done);
 

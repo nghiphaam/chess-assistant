@@ -24,7 +24,7 @@ Works in online games, bot games and puzzles.
 
 ### Puzzles
 
-On the Objective-C puzzle screens (rated puzzles, Puzzle Rush, learning puzzles) the assistant reads the exact position from the board (`fenForCurrentPosition:flipped:`) and the puzzle's own solution line from the screen's `CHTactic` (`initialFEN` + `solutionMoves`). It replays the solution from the start position until it reaches the position on the board and shows (or plays) the next move of the line. If the position is not on the line, or those selectors are missing, it falls back to reading the pieces from their accessibility labels and finally to the engine. Puzzles on the Swift board (`SwiftChessBoard`, the main puzzle mode) use the engine on the position read from the board model. Every step logs to the Debug Log (`puzzle solution move #n`, `PUZZLE FEN`), which is what to check first if a puzzle mode misbehaves.
+On the Objective-C puzzle screens (rated puzzles, Puzzle Rush, learning puzzles) the assistant reads the exact position from the board (`fenForCurrentPosition:flipped:`) and the puzzle's own solution line from the screen's `CHTactic` (`initialFEN` + `solutionMoves`). It replays the solution from the start position until it reaches the position on the board and shows (or plays) the next move of the line. If the position is not on the line, or those selectors are missing, it falls back to reading the pieces from their accessibility labels and finally to the engine. Puzzles on the Swift board (`SwiftChessBoard`) use the engine. Every step logs to the Debug Log (`puzzle solution move #n`, `PUZZLE FEN`), which is what to check first if a puzzle mode misbehaves.
 
 ## Install
 
@@ -92,7 +92,6 @@ CI does all of this automatically. See [.github/workflows/build.yml](.github/wor
 | `Tweak.xm` | Main tweak: board/FEN detection, arrow rendering, settings UI, auto play |
 | `engine.mm` | Stockfish embedded via UCI stream redirection (`EngineGo`, `EngineStop`, search options) and the C entry points used by the tweak |
 | `engine_core.cpp` | Pure C++ on top of Stockfish's `Position`: FEN legality, legal moves, SAN <-> UCI, puzzle line replay. No Foundation, unit-tested in `tests/` |
-| `board_model.cpp` | Decoder for the position the Swift board keeps in memory (`currentGameState.position`); layout derived from the 4.10.43 reflection metadata, validated at runtime |
 | `tests/` | `make -C tests run` builds `engine_core` against the Stockfish sources and checks perft, SAN round trips and puzzle replay |
 | `maia.mm` | Maia 3 CoreML inference wrapper |
 | `tools/recover_ipa.py` | Rebuilds a valid .ipa from one whose zip directory was cut off |

@@ -106,6 +106,17 @@ int    gCurPV     = -1;
 
 std::atomic<bool> gEngineStarted{false};
 
+std::mutex        gLogMutex;
+EngineLogBlock    gLogBlock = nil;
+std::atomic<int>  gLogBudget{200};
+
+void emitLog(const std::string &s) {
+    if (gLogBudget.fetch_sub(1) <= 0) return;
+    EngineLogBlock b;
+    { std::lock_guard<std::mutex> lk(gLogMutex); b = gLogBlock; }
+    if (b) b(s.c_str());
+}
+
 void resetCands() {
     for (int i = 0; i <= MAXPV; i++) gCand[i] = Cand();
 }
@@ -158,7 +169,7 @@ void handleLine(const std::string &ln) {
 
     if (ln.compare(0, 5, "info ") == 0) {
         size_t pvp = ln.find(" pv ");
-        if (pvp == std::string::npos) return;
+        if (pvp == std::string::npos) { emitLog(ln); return; }
         int idx = 1;
         size_t mp = ln.find(" multipv ");
         if (mp != std::string::npos) { std::istringstream is(ln.substr(mp + 9)); is >> idx; }
@@ -188,6 +199,7 @@ void handleLine(const std::string &ln) {
         std::string bm;
         { std::istringstream is(ln.substr(9)); is >> bm; }
 
+        emitLog(ln);
         EngineResultBlock cb = nil;
         EngineLine out[MAXPV];
         int count = 0;
@@ -234,7 +246,11 @@ void engineThread() {
     gIn.push(std::string("setoption name Threads value ") + std::to_string(threads) + "\n");
     gIn.push(std::string("setoption name Hash value ") + std::to_string(ENGINE_HASH_MB) + "\n");
 
-    gOut.setHandler(handleLine);
+    emitLog("engine thread up, Threads=" + std::to_string(threads) + " Hash=" + std::to_string(ENGINE_HASH_MB));
+    gOut.setHandler([](const std::string &ln) {
+        if (ln.compare(0, 5, "info ") != 0 && ln.compare(0, 9, "bestmove ") != 0) emitLog(ln);
+        handleLine(ln);
+    });
     std::cin.rdbuf(&gIn);
     std::cout.rdbuf(&gOut);
 
@@ -249,6 +265,11 @@ bool copyOut(const std::string &s, char *out, int cap) {
 
 }  // namespace
 
+extern "C" void EngineSetLog(EngineLogBlock log) {
+    std::lock_guard<std::mutex> lk(gLogMutex);
+    gLogBlock = [log copy];
+}
+
 extern "C" void EngineStart(void) {
     bool expected = false;
     if (gEngineStarted.compare_exchange_strong(expected, true))
@@ -262,6 +283,7 @@ extern "C" void EngineGo(const char *fen, int depth, int elo, int multipv, Engin
     if (multipv > MAXPV) multipv = MAXPV;
     if (depth < 1) depth = 1;
 
+    emitLog(std::string("go depth ") + std::to_string(depth) + " elo " + std::to_string(elo) + " pv " + std::to_string(multipv));
     std::lock_guard<std::mutex> lk(gReqMutex);
     while (gQueue.size() >= 4) gQueue.pop_front();
     gQueue.push_back(Req{ std::string(fen), depth, elo, multipv, [done copy] });

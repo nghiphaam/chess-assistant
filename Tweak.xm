@@ -109,7 +109,7 @@ static void dbg(NSString *msg) {
     NSString *line = [NSString stringWithFormat:@"[%s] %@", ts, msg ?: @""];
     dispatch_async(gLogQueue, ^{
         [gLog addObject:line];
-        while (gLog.count > 200) [gLog removeObjectAtIndex:0];
+        while (gLog.count > 400) [gLog removeObjectAtIndex:0];
         if (gLogFile) {
             fputs(line.UTF8String, gLogFile);
             fputc('\n', gLogFile);
@@ -2740,9 +2740,11 @@ static id findOnlineGame(UIView *board) {
 
 static BOOL drivePuzzle(UIView *board);
 static BOOL driveLegacyPuzzle(UIView *board);
+static void chCensusTick(void);
 
 static void enginePollTick(void) {
     if (!gEnabled) return;
+    chCensusTick();     // log only
 
     if (gHasEval &&
         !(gBotBoard  && isBoardOnScreen(gBotBoard)) &&
@@ -2977,67 +2979,6 @@ static int       gBotSide = 0;
 static char      gPrevBotBoard[8][8];
 static BOOL      gHavePrevBoard = NO;
 
-// ---- Position straight from the Swift board's model -------------------------------------------
-// SwiftChessBoard.ChessBoard keeps its position in currentGameState.position (pieces, active
-// colour, castling rights), see board_model.h. This needs no piece views, so it also works while
-// pieces animate, and it knows whose turn it is instead of guessing it from board diffs.
-static size_t chHeapSize(const void *p) { return malloc_size(p); }
-
-static void chLogModelStatusOnce(const char *what, const uint8_t *state, size_t avail) {
-    static NSString *sLast = nil;
-    NSString *msg = [NSString stringWithUTF8String:what];
-    if ([msg isEqualToString:sLast]) return;
-    sLast = msg;
-    NSMutableString *hex = [NSMutableString string];
-    for (size_t i = 0; state && i + 8 <= avail && i < 96; i += 8) {
-        uint64_t w; memcpy(&w, state + i, 8);
-        [hex appendFormat:@" %llx", (unsigned long long)w];
-    }
-    dbg([NSString stringWithFormat:@"board model: %@ | state words:%@", msg, hex]);
-}
-
-static NSString *buildModelFEN(UIView *board, int *outUserColor, int *outStm) {
-    Class cls = [board class];
-    Ivar iv = class_getInstanceVariable(cls, "currentGameState");
-    if (!iv) { chLogModelStatusOnce("no currentGameState ivar", NULL, 0); return nil; }
-    ptrdiff_t off = ivar_getOffset(iv);
-    size_t inst = class_getInstanceSize(cls);
-    if (off <= 0 || (size_t)off + 40 > inst) { chLogModelStatusOnce("currentGameState offset outside object", NULL, 0); return nil; }
-
-    const uint8_t *state = (const uint8_t *)(__bridge const void *)board + off;
-    size_t avail = MIN(inst - (size_t)off, (size_t)160);
-
-    BoardModel::Position pos;
-    BoardModel::Status st = BoardModel::readBoardModel(state, avail, chHeapSize, pos);
-    if (st != BoardModel::Status::Ok) {
-        chLogModelStatusOnce(BoardModel::statusName(st), state, avail);
-        return nil;
-    }
-
-    NSString *fen = [NSString stringWithFormat:@"%s %c %s %s %d %d", pos.placement,
-                     pos.activeColor ? 'b' : 'w', pos.castling, pos.enPassant, pos.halfmove, pos.fullmove];
-    if (!fenHasBothKings(fen) || !StockfishFenLegal(fen.UTF8String)) {
-        chLogModelStatusOnce("decoded position is not a legal FEN", state, avail);
-        return nil;
-    }
-
-    int userColor = pos.perspective;
-    if (userColor < 0) {
-        Ivar fl = class_getInstanceVariable(cls, "isFlipped");
-        userColor = (fl && (*((const uint8_t *)(__bridge const void *)board + ivar_getOffset(fl)) & 1)) ? 1 : 0;
-    }
-    if (outUserColor) *outUserColor = userColor;
-    if (outStm) *outStm = pos.activeColor;
-
-    static int sLoggedVariant = -1;
-    if (sLoggedVariant != pos.layoutVariant) {
-        sLoggedVariant = pos.layoutVariant;
-        dbg([NSString stringWithFormat:@"FEN via board model (%s layout)",
-             pos.layoutVariant == 0 ? "derived" : "scanned"]);
-    }
-    return fen;
-}
-
 static NSString *buildBotFEN(UIView *board, int *outUserColor) {
     const uint8_t *base = (const uint8_t *)(__bridge const void *)board;
 
@@ -3209,6 +3150,132 @@ static NSString *buildBotFEN(UIView *board, int *outUserColor) {
             pl, gBotSide ? @"b" : @"w", cas];
 }
 
+// ---- DIAGNOSTIC ONLY: read the position from the Swift board's model (not used for play in this build) ----
+// SwiftChessBoard.ChessBoard keeps its position in currentGameState.position (pieces, active
+// colour, castling rights), see board_model.h. This needs no piece views, so it also works while
+// pieces animate, and it knows whose turn it is instead of guessing it from board diffs.
+static size_t chHeapSize(const void *p) { return malloc_size(p); }
+
+static void chLogModelStatusOnce(const char *what, const uint8_t *state, size_t avail) {
+    static NSString *sLast = nil;
+    NSString *msg = [NSString stringWithUTF8String:what];
+    if ([msg isEqualToString:sLast]) return;
+    sLast = msg;
+    NSMutableString *hex = [NSMutableString string];
+    for (size_t i = 0; state && i + 8 <= avail && i < 96; i += 8) {
+        uint64_t w; memcpy(&w, state + i, 8);
+        [hex appendFormat:@" %llx", (unsigned long long)w];
+    }
+    dbg([NSString stringWithFormat:@"board model: %@ | state words:%@", msg, hex]);
+}
+
+static NSString *buildModelFEN(UIView *board, int *outUserColor, int *outStm) {
+    Class cls = [board class];
+    Ivar iv = class_getInstanceVariable(cls, "currentGameState");
+    if (!iv) { chLogModelStatusOnce("no currentGameState ivar", NULL, 0); return nil; }
+    ptrdiff_t off = ivar_getOffset(iv);
+    size_t inst = class_getInstanceSize(cls);
+    if (off <= 0 || (size_t)off + 40 > inst) { chLogModelStatusOnce("currentGameState offset outside object", NULL, 0); return nil; }
+
+    const uint8_t *state = (const uint8_t *)(__bridge const void *)board + off;
+    size_t avail = MIN(inst - (size_t)off, (size_t)160);
+
+    BoardModel::Position pos;
+    BoardModel::Status st = BoardModel::readBoardModel(state, avail, chHeapSize, pos);
+    if (st != BoardModel::Status::Ok) {
+        chLogModelStatusOnce(BoardModel::statusName(st), state, avail);
+        return nil;
+    }
+
+    NSString *fen = [NSString stringWithFormat:@"%s %c %s %s %d %d", pos.placement,
+                     pos.activeColor ? 'b' : 'w', pos.castling, pos.enPassant, pos.halfmove, pos.fullmove];
+    if (!fenHasBothKings(fen) || !StockfishFenLegal(fen.UTF8String)) {
+        chLogModelStatusOnce("decoded position is not a legal FEN", state, avail);
+        return nil;
+    }
+
+    int userColor = pos.perspective;
+    if (userColor < 0) {
+        Ivar fl = class_getInstanceVariable(cls, "isFlipped");
+        userColor = (fl && (*((const uint8_t *)(__bridge const void *)board + ivar_getOffset(fl)) & 1)) ? 1 : 0;
+    }
+    if (outUserColor) *outUserColor = userColor;
+    if (outStm) *outStm = pos.activeColor;
+
+    static int sLoggedVariant = -1;
+    if (sLoggedVariant != pos.layoutVariant) {
+        sLoggedVariant = pos.layoutVariant;
+        dbg([NSString stringWithFormat:@"FEN via board model (%s layout)",
+             pos.layoutVariant == 0 ? "derived" : "scanned"]);
+    }
+    return fen;
+}
+
+// ---- Diagnostics only (changes nothing): what Swift boards exist and how they would be read ----
+static BOOL chIsSwiftBoard(UIView *v) {
+    if (!v) return NO;
+    static NSMutableDictionary<NSString *, NSNumber *> *cache = nil;
+    if (!cache) cache = [NSMutableDictionary dictionary];
+    Class c = [v class];
+    NSString *n = NSStringFromClass(c);
+    NSNumber *hit = cache[n];
+    if (hit) return hit.boolValue;
+    BOOL ok = class_getInstanceVariable(c, "currentGameState") != NULL;
+    cache[n] = @(ok);
+    return ok;
+}
+
+static NSString *chChainDescription(UIResponder *r, int maxNames) {
+    NSMutableString *chain = [NSMutableString string];
+    for (int d = 0; d < 40 && r; d++, r = [r nextResponder]) {
+        if (d < maxNames) [chain appendFormat:@"%@%@", d ? @" > " : @"", NSStringFromClass([r class])];
+    }
+    return chain;
+}
+
+static void chCensusTick(void) {
+    static NSDate *sLast = nil;
+    NSDate *now = [NSDate date];
+    if (sLast && [now timeIntervalSinceDate:sLast] < 2.0) return;
+    sLast = now;
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) return;
+
+    static NSMapTable<UIView *, NSString *> *seen = nil;
+    if (!seen) seen = [NSMapTable weakToStrongObjectsMapTable];
+    static NSInteger sLastCount = -1;
+
+    NSInteger boards = 0;
+    int budget = 6000;
+    for (UIScene *sc in app.connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+            if (w.hidden || w.alpha < 0.01) continue;
+            NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
+            while (stack.count && budget-- > 0) {
+                UIView *v = [stack lastObject];
+                [stack removeLastObject];
+                if (v.hidden || v.alpha < 0.01) continue;
+                if (chIsSwiftBoard(v)) {
+                    boards++;
+                    int uc = -1, stm = -1;
+                    NSString *fen = buildModelFEN(v, &uc, &stm);
+                    NSString *sum = [NSString stringWithFormat:@"census: %@ %.0fx%.0f onScreen=%d model=%@ user=%d stm=%d | %@",
+                                     NSStringFromClass([v class]), v.bounds.size.width, v.bounds.size.height,
+                                     isBoardOnScreen(v), fen ?: @"unreadable", uc, stm, chChainDescription(v, 30)];
+                    if (![seen[v] isEqualToString:sum]) { [seen setObject:sum forKey:v]; dbg(sum); }
+                    continue;
+                }
+                for (UIView *sub in v.subviews) [stack addObject:sub];
+            }
+        }
+    }
+    if (boards != sLastCount) {
+        sLastCount = boards;
+        dbg([NSString stringWithFormat:@"census: %ld Swift board(s) in the view tree", (long)boards]);
+    }
+}
+
 static BOOL processBotBoard(UIView *board) {
     if (!board || !board.window) return NO;
 
@@ -3217,6 +3284,13 @@ static BOOL processBotBoard(UIView *board) {
     if (!isBoardOnScreen(board)) return NO;
     gBotBoard = board;
     dumpMoveSelectors(board, @"board");
+    {
+        static __weak UIView *sNoteBoard = nil;
+        if (sNoteBoard != board) {
+            sNoteBoard = board;
+            dbg([NSString stringWithFormat:@"processBotBoard: ChessBoard reached via layout hook | %@", chChainDescription(board, 30)]);
+        }
+    }
 
     BOOL inBotGame = NO;
     gPuzzleCtx = NO;
@@ -3227,34 +3301,23 @@ static BOOL processBotBoard(UIView *board) {
             inBotGame = YES; gPuzzleCtx = YES; break;
         }
         if ([cn containsString:@"PlayBot"] || [cn containsString:@"Coach"] ||
-            [cn containsString:@"Lesson"] || [cn containsString:@"LiveGame"] ||
-            [cn containsString:@"DailyGame"]) { inBotGame = YES; break; }
+            [cn containsString:@"Lesson"]) { inBotGame = YES; break; }
         pr = [pr nextResponder];
     }
-    if (!inBotGame) return NO;
+    if (!inBotGame) {
+        static __weak UIView *sNoGate = nil;
+        if (sNoGate != board) {
+            sNoGate = board;
+            dbg([NSString stringWithFormat:@"processBotBoard: skipped, screen not recognised | %@", chChainDescription(board, 30)]);
+        }
+        return NO;
+    }
 
     gOnlineGame = nil;
     gBoardView = board;
     gDrawBoard = board;
-    int userColor = 0, modelStm = -1;
-    NSString *fen = buildModelFEN(board, &userColor, &modelStm);
-    if (fen) {
-        gBotSide = modelStm;
-        gForcedFlip = userColor;
-        // a new game starts when the start position shows up again with white to move
-        static NSString *sLastModelPlacement = nil;
-        NSString *placement = [fen substringToIndex:[fen rangeOfString:@" "].location];
-        if (![placement isEqualToString:sLastModelPlacement]) {
-            sLastModelPlacement = [placement copy];
-            if (!gPuzzleCtx && modelStm == 0 &&
-                [placement isEqualToString:@"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"]) {
-                if (gAccCount > 0) resetAccuracy();
-                [gUciSeq setString:@""];
-            }
-        }
-    } else {
-        fen = buildBotFEN(board, &userColor);
-    }
+    int userColor = 0;
+    NSString *fen = buildBotFEN(board, &userColor);
     if (!fen) return YES;
 
     setMyColor(userColor, @"processBotBoard");
@@ -3267,7 +3330,7 @@ static BOOL processBotBoard(UIView *board) {
         fetchMove(fen);
     } else {
         clearArrow();
-        if (!gPuzzleCtx) analyzeUserMove(fen);
+        analyzeUserMove(fen);
     }
     return YES;
 }
@@ -4162,7 +4225,26 @@ static void installBoardHooks(void) {
     gOrigLayouts = [NSMutableDictionary dictionary];
     loadPrefs();
     dbg(@"loaded v2.6.0 (SF19 + Maia3, Chess.com 4.10.43)");
+    EngineSetLog(^(const char *line) { dbg([NSString stringWithFormat:@"SF: %s", line]); });
     EngineStart();
+
+    // Diagnostics: engine health check, independent of any board (one shallow search of the start position)
+    {
+        static BOOL sSelfTestDone = NO;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            EngineGo("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 8, 3190, 1,
+                     ^(const EngineLine *lines, int count) {
+                sSelfTestDone = YES;
+                dbg([NSString stringWithFormat:@"engine self-test OK: %s (%d line%s)",
+                     count ? lines[0].move : "-", count, count == 1 ? "" : "s"]);
+            });
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!sSelfTestDone) dbg(@"engine self-test FAILED: no answer within 22 s (engine not running or net not loaded)");
+        });
+    }
 
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                       object:nil
