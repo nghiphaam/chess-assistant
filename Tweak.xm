@@ -3263,7 +3263,7 @@ static void chCensusTick(void) {
                     NSString *sum = [NSString stringWithFormat:@"census: %@ %.0fx%.0f onScreen=%d model=%@ user=%d stm=%d | %@",
                                      NSStringFromClass([v class]), v.bounds.size.width, v.bounds.size.height,
                                      isBoardOnScreen(v), fen ?: @"unreadable", uc, stm, chChainDescription(v, 30)];
-                    if (![seen[v] isEqualToString:sum]) { [seen setObject:sum forKey:v]; dbg(sum); }
+                    if (![[seen objectForKey:v] isEqualToString:sum]) { [seen setObject:sum forKey:v]; dbg(sum); }
                     continue;
                 }
                 for (UIView *sub in v.subviews) [stack addObject:sub];
